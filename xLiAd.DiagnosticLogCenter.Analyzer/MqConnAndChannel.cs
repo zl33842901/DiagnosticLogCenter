@@ -28,8 +28,17 @@ namespace xLiAd.DiagnosticLogCenter.Analyzer
             Factory.UserName = rabbitSetting.RabbitMqUserName;
             Factory.Password = rabbitSetting.RabbitMqPassword;
             Factory.AutomaticRecoveryEnabled = true;
+            Factory.TopologyRecoveryEnabled = true;
+            Factory.NetworkRecoveryInterval = TimeSpan.FromSeconds(5);
+
             Connection = Factory.CreateConnection();
-            Connection.ConnectionShutdown += ReConnect;
+            //Connection.ConnectionShutdown += ReConnect;
+            Connection.ConnectionShutdown += (sender, e) =>
+            {
+                Console.WriteLine($"RabbitMQ 连接断开：{e.ReplyText}，原因：{e.Initiator}");
+                // 不要在这里做任何重连动作
+            };
+
             Channel = Connection.CreateModel();
             Channel.ExchangeDeclare(rabbitSetting.RabbitMqExchangeName, "direct", durable: true, autoDelete: false, arguments: null);
 

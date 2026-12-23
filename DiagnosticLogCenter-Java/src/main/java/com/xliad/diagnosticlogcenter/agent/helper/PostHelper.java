@@ -25,6 +25,11 @@ public class PostHelper {
     private static final LocalCacheHelper localCacheHelper = new LocalCacheHelper();
     private static final Object clearLock = new Object();
 
+    // 单批上报上限：取 gRPC 消息上限的二分之一（5MB），避免单批过大被服务端拒绝
+    private static final int MAX_MESSAGE_SIZE = 10 * 1024 * 1024;
+    private static final int MAX_BATCH_BYTES = MAX_MESSAGE_SIZE / 2;
+    private static final int ITEM_SIZE_OVERHEAD = 8; // protobuf repeated 字段的 tag + length 预估开销
+
     // gRPC 相关
     private static ManagedChannel channel;
     private static DiaglogerGrpc.DiaglogerBlockingStub blockingStub;
@@ -60,7 +65,7 @@ public class PostHelper {
                     .keepAliveTimeout(10, TimeUnit.SECONDS)
                     .keepAliveWithoutCalls(true)  // 即使没有调用也保持连接
                     .idleTimeout(60, TimeUnit.SECONDS)
-                    .maxInboundMessageSize(10 * 1024 * 1024)
+                    .maxInboundMessageSize(MAX_MESSAGE_SIZE)
                     .build();
 
             // 创建阻塞式存根
@@ -75,30 +80,29 @@ public class PostHelper {
     }
 
     private static void timerElapsed() {
-        LogDto dto = LogDto.newBuilder().build();
+        LogDto.Builder builder = LogDto.newBuilder();
+        long batchBytes = 0;
+        boolean allBatchesSucceeded = true;
         LogDtoItem item;
         while ((item = logContainer.poll()) != null) {
-            dto = dto.toBuilder().addItems(item).build();
-        }
-
-        boolean shouldClearCacheLogs = false;
-        if (dto.getItemsList().isEmpty()) {
-            shouldClearCacheLogs = true;
-        } else {
-            try {
-                // 发送日志到收集服务器
-                sendLogs(dto);
-                shouldClearCacheLogs = true;
-            } catch (Exception ex) {
-                System.out.println("DiagnosticLogCenter: An error occurred while sending logs:");
-                ex.printStackTrace();
-                if (localCacheHelper.writeLog(dto)) {
-                    System.out.println("DiagnosticLogCenter: Component has cached logs locally.");
-                }
+            int itemSize = item.getSerializedSize() + ITEM_SIZE_OVERHEAD;
+            // 达到（或再添加会超过）单批上限时，先直接 post 当前批次，再继续循环组装下一批
+            if (batchBytes > 0 && batchBytes + itemSize > MAX_BATCH_BYTES) {
+                allBatchesSucceeded &= sendBatch(builder.build());
+                builder = LogDto.newBuilder();
+                batchBytes = 0;
             }
+            builder.addItems(item);
+            batchBytes += itemSize;
         }
 
-        if (shouldClearCacheLogs) {
+        // 发送最后一批
+        if (builder.getItemsCount() > 0) {
+            allBatchesSucceeded &= sendBatch(builder.build());
+        }
+
+        // 仅在所有批次都发送成功（且没有新日志）时才清理本地缓存
+        if (allBatchesSucceeded) {
             synchronized (clearLock) {
                 try {
                     LocalCacheHelper.CacheResult result = localCacheHelper.peekClearLog();
@@ -112,6 +116,23 @@ public class PostHelper {
                     ex.printStackTrace();
                 }
             }
+        }
+    }
+
+    private static boolean sendBatch(LogDto dto) {
+        if (dto == null || dto.getItemsCount() == 0) {
+            return true;
+        }
+        try {
+            sendLogs(dto);
+            return true;
+        } catch (Exception ex) {
+            System.out.println("DiagnosticLogCenter: An error occurred while sending logs:");
+            ex.printStackTrace();
+            if (localCacheHelper.writeLog(dto)) {
+                System.out.println("DiagnosticLogCenter: Component has cached logs locally.");
+            }
+            return false;
         }
     }
 

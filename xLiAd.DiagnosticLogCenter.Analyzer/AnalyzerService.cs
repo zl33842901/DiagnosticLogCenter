@@ -83,6 +83,35 @@ namespace xLiAd.DiagnosticLogCenter.Analyzer
                     var messageCallCount = DataHolder[key].Count(x => x.HappenTime > baseTime && x.Message == dto.Message);
                     var messageFailCount = DataHolder[key].Count(x => x.HappenTime > baseTime && x.Message == dto.Message && !x.Success);
                     var thisMessageConfig = config.AlterSettings.Where(x => x.Message == dto.Message).FirstOrDefault();
+                    // 新增逻辑：如果精确匹配不存在，尝试通配符匹配
+                    if (thisMessageConfig == null)
+                    {
+                        // 查找所有Message不等于"*"但包含"*"的配置项
+                        var wildcardConfigs = config.AlterSettings
+                            .Where(x => x.Message != "*" && x.Message != "**" && x.Message.Contains("*"))
+                            .ToList();
+
+                        foreach (var configItem in wildcardConfigs)
+                        {
+                            // 将*替换为正则的.*（匹配任意字符）
+                            var pattern = "^" + System.Text.RegularExpressions.Regex.Escape(configItem.Message).Replace("\\*", ".*") + "$";
+
+                            // 使用正则匹配
+                            if (System.Text.RegularExpressions.Regex.IsMatch(dto.Message, pattern))
+                            {
+                                thisMessageConfig = configItem;
+                                break; // 找到第一个匹配的就退出
+                            }
+                        }
+                    }
+                    if (thisMessageConfig != null && thisMessageConfig.LowestFailRate >= 99 && thisMessageConfig.LowestFailCount >= 99)
+                    {
+                        DataHolder[key] = new ConcurrentBag<LogModel>(
+                            DataHolder[key].Where(x => x != dto)
+                        );
+                        rabbit.Channel.BasicAck(eventArgs.DeliveryTag, false);
+                        return;
+                    }
                     if (thisMessageConfig == null)
                         thisMessageConfig = config.AlterSettings.Where(x => x.Message == "*").FirstOrDefault();
                     if (thisMessageConfig == null)

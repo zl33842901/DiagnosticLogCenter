@@ -278,13 +278,17 @@
                             (a.MethodName && a.MethodName.indexOf(k)>-1) ||
                             (a.ClassName && a.ClassName.indexOf(k)>-1) ||
                             (a.DataSource && a.DataSource.indexOf(k)>-1) ||
-                            (a.DataBase && a.DataBase.indexOf(k)>-1) ||
+                            (a.Database && a.Database.indexOf(k)>-1) ||
                             (a.CommandText && a.CommandText.indexOf(k)>-1) ||
                             (a.Parameters && a.Parameters.indexOf(k)>-1) ||
                             (a.Message && a.Message.indexOf(k)>-1) ||
                             (a.Content && a.Content.indexOf(k)>-1)
                           )
                             l.push(a)
+                        }
+                    if (l.length === 0) {
+                        this.$message.warning("没有找到匹配的日志");
+                        return;  // 不切换数组，保持原样
                     }
                     this.CurrentAddtion = l;
                     this.AdditionSearch.KeywordsDisabled = true;
