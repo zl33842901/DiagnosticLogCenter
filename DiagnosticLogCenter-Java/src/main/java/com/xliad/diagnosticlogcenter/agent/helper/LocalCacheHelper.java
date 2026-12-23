@@ -1,21 +1,23 @@
 package com.xliad.diagnosticlogcenter.agent.helper;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xliad.diagnosticlogcenter.grpc.LogDto;
-import com.xliad.diagnosticlogcenter.grpc.LogDtoItem;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 
 public class LocalCacheHelper {
     private String realSavePath;
     private static final String TRY_FILE_NAME = "try.txt";
     private static final Object WRITE_LOCK = new Object();
-    private static final ObjectMapper objectMapper = new ObjectMapper();
+
+    // 单次补发读回上限，防止缓存文件过大时一次性读回内存导致 OOM；超限丢弃最旧的批次
+    private static final int MAX_REPLAY_BYTES = 32 * 1024 * 1024; // 解码后日志字节上限 32MB
+    private static final int MAX_REPLAY_LINES = 512;              // 单次最多补发 512 个批次
+    private static final int MAX_LINE_CHARS = 16 * 1024 * 1024;   // 单行 Base64 字符上限（约 12MB 二进制）
 
     public LocalCacheHelper(String savePath) {
         boolean success = false;
@@ -67,8 +69,11 @@ public class LocalCacheHelper {
         }
     }
 
+    /**
+     * 用 Protobuf 原生字节 + Base64 行存储，避免 Jackson 序列化 Protobuf LogDto 的自引用异常
+     */
     public boolean writeLog(LogDto log) {
-        if (realSavePath == null || realSavePath.isEmpty()) {
+        if (realSavePath == null || realSavePath.isEmpty() || log == null) {
             return false;
         }
 
@@ -76,11 +81,12 @@ public class LocalCacheHelper {
         Path filePath = Paths.get(realSavePath, fileName);
 
         try {
-            String json = objectMapper.writeValueAsString(log) + System.lineSeparator();
-            Files.write(filePath, json.getBytes(),
+            String line = Base64.getEncoder().encodeToString(log.toByteArray()) + System.lineSeparator();
+            Files.write(filePath, line.getBytes(StandardCharsets.UTF_8),
                     StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             return true;
         } catch (Exception e) {
+            System.out.println("DiagnosticLogCenter: failed to write local cache: " + e.getMessage());
             return false;
         }
     }
@@ -92,8 +98,6 @@ public class LocalCacheHelper {
 
         try {
             Path dir = Paths.get(realSavePath);
-
-            // 使用 try-with-resources 确保 Stream 被关闭
             Optional<Path> oldestFile;
             try (Stream<Path> stream = Files.list(dir)) {
                 oldestFile = stream
@@ -105,28 +109,80 @@ public class LocalCacheHelper {
                                 return 0;
                             }
                         });
-            }  // ← 这里 Stream 会自动关闭
+            }
 
             if (oldestFile.isPresent()) {
                 Path file = oldestFile.get();
-                List<LogDto> result = new ArrayList<>();
+                Deque<LogDto> keptLogs = new ArrayDeque<>();
+                Deque<String> keptLines = new ArrayDeque<>();
+                long keptBytes = 0;
+                int overflowDropped = 0;
 
-                List<String> lines = Files.readAllLines(file);
-                for (String line : lines) {
-                    if (line != null && !line.trim().isEmpty()) {
-                        result.add(objectMapper.readValue(line, LogDto.class));
+                // 流式逐行读取，坏行跳过，超限丢弃最旧的批次，只保留最新且在阈值内的内容
+                try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        String trimmed = line.trim();
+                        if (trimmed.isEmpty()) {
+                            continue;
+                        }
+                        if (trimmed.length() > MAX_LINE_CHARS) {
+                            System.out.println("DiagnosticLogCenter: skip oversized cache line in " + file.getFileName());
+                            continue;
+                        }
+                        try {
+                            byte[] bytes = Base64.getDecoder().decode(trimmed);
+                            LogDto log = LogDto.parseFrom(bytes);
+                            keptLogs.addLast(log);
+                            keptLines.addLast(trimmed);
+                            keptBytes += bytes.length;
+                            while (keptBytes > MAX_REPLAY_BYTES || keptLogs.size() > MAX_REPLAY_LINES) {
+                                LogDto removed = keptLogs.removeFirst();
+                                keptLines.removeFirst();
+                                keptBytes -= removed.getSerializedSize();
+                                overflowDropped++;
+                            }
+                        } catch (Exception parseEx) {
+                            // 兼容旧版 JSON 行或破损行：跳过单条，不阻塞整个文件
+                            System.out.println("DiagnosticLogCenter: skip invalid cache line in "
+                                    + file.getFileName() + ": " + parseEx.getMessage());
+                        }
                     }
                 }
 
-                Runnable action = () -> {
+                if (keptLogs.isEmpty()) {
+                    // 无可补发内容（全坏行或超限），删除文件避免每轮卡住
                     try {
                         Files.deleteIfExists(file);
                     } catch (IOException e) {
                         e.printStackTrace();
                     }
+                    return null;
+                }
+
+                final int droppedByLimit = overflowDropped;
+                Runnable action = () -> {
+                    try {
+                        if (droppedByLimit > 0) {
+                            // 还有未读回来的新行，写回文件留待下一轮，不删除
+                            try (BufferedWriter writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
+                                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                                for (String keptLine : keptLines) {
+                                    writer.write(keptLine);
+                                    writer.write(System.lineSeparator());
+                                }
+                            }
+                            System.out.println("DiagnosticLogCenter: kept " + keptLines.size()
+                                    + " cache lines for next round in " + file.getFileName());
+                        } else {
+                            Files.deleteIfExists(file);
+                        }
+                    } catch (IOException e) {
+                        e.printStackTrace();
+                    }
                 };
 
-                return new CacheResult(result, action);
+                return new CacheResult(new ArrayList<>(keptLogs), action);
             }
         } catch (Exception e) {
             e.printStackTrace();

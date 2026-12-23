@@ -9,6 +9,8 @@ import io.grpc.StatusRuntimeException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -107,15 +109,65 @@ public class PostHelper {
                 try {
                     LocalCacheHelper.CacheResult result = localCacheHelper.peekClearLog();
                     if (result != null && result.getLogs() != null && !result.getLogs().isEmpty()) {
+                        List<LogDto> failedBatches = new ArrayList<>();
                         for (LogDto log : result.getLogs()) {
-                            sendLogs(log);
+                            // 补发前按 5MB 校验并拆批，避免旧缓存或异常大行超过单批上限
+                            sendCachedDto(log, failedBatches);
                         }
+                        // 先清理本文件（或写回剩余行），再把本轮补发失败的批次重新落盘，避免死循环/重复补发
                         result.getAction().run();
+                        for (LogDto failed : failedBatches) {
+                            if (localCacheHelper.writeLog(failed)) {
+                                System.out.println("DiagnosticLogCenter: Component has cached logs locally.");
+                            }
+                        }
                     }
                 } catch (Exception ex) {
                     ex.printStackTrace();
                 }
             }
+        }
+    }
+
+    /**
+     * 补发缓存批次：超过 5MB 时按条目拆批后逐批发；失败批次收集到 failedBatches 中，不直接写回缓存
+     */
+    private static boolean sendCachedDto(LogDto dto, List<LogDto> failedBatches) {
+        if (dto == null || dto.getItemsCount() == 0) {
+            return true;
+        }
+        if (dto.getSerializedSize() <= MAX_BATCH_BYTES || dto.getItemsCount() == 1) {
+            return sendOne(dto, failedBatches);
+        }
+
+        LogDto.Builder builder = LogDto.newBuilder();
+        long batchBytes = 0;
+        boolean allOk = true;
+        for (LogDtoItem item : dto.getItemsList()) {
+            int itemSize = item.getSerializedSize() + ITEM_SIZE_OVERHEAD;
+            if (batchBytes > 0 && batchBytes + itemSize > MAX_BATCH_BYTES) {
+                allOk &= sendCachedDto(builder.build(), failedBatches);
+                builder = LogDto.newBuilder();
+                batchBytes = 0;
+            }
+            builder.addItems(item);
+            batchBytes += itemSize;
+        }
+        if (builder.getItemsCount() > 0) {
+            allOk &= sendCachedDto(builder.build(), failedBatches);
+        }
+        return allOk;
+    }
+
+    private static boolean sendOne(LogDto dto, List<LogDto> failedBatches) {
+        try {
+            sendLogs(dto);
+            return true;
+        } catch (Exception ex) {
+            System.out.println("DiagnosticLogCenter: An error occurred while resending cached logs:");
+            ex.printStackTrace();
+            failedBatches.add(dto);
+            return false;
         }
     }
 
